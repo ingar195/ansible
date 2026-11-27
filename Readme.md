@@ -94,6 +94,23 @@ Metrics, logs and alerts for the whole fleet. It is push-based: each host's Allo
 ansible-playbook -i hosts.ini site.yml --tags monitoring_agent --limit 'all:!template'
 ```
 
+### Windows
+
+Windows PCs are not managed by Ansible (keep them out of `hosts.ini`). Copy [scripts/install-alloy-windows.ps1](scripts/install-alloy-windows.ps1) to the PC and run it in an elevated PowerShell (needs `winget`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-alloy-windows.ps1
+```
+
+What it ships:
+
+- Host metrics, including RAM, GPU engine time and GPU memory (`windows_*`, so the Linux `node_*` dashboards and alerts don't cover them; use the **Windows PC** dashboard).
+- The System and Application event logs, and `C:\ProgramData\apps\<app>\*.log`.
+- NVIDIA GPUs: a startup task reads `nvidia-smi` every 15 seconds (`nvidia_smi_*`: load, temperature, power, fan, memory, clocks).
+- FPS, where RivaTuner Statistics Server is installed: a logon task publishes `rtss_fps_average` and `rtss_fps_min` (lowest one-second sample per 15 s, not a 1% low) per program. RTSS must be running. Desktop apps are hidden by the `$skip` list in the script.
+
+Alloy's only listening port is bound to `127.0.0.1:12345`; no inbound firewall rule is needed. Rerun the script to re-apply the config. Upgrade Alloy with `winget upgrade GrafanaLabs.Alloy`.
+
 ## 🚨 Critical Warnings
 **Firewall & Security**
 By default, these playbooks will **enable UFW and Fail2Ban**.
