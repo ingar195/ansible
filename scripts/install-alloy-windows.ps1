@@ -142,8 +142,12 @@ $fields = [ordered]@{
     'clocks.current.memory'   = 'clock_memory_hertz', 1000000
 }
 $query = "index,name," + ($fields.Keys -join ',')
+# Miner process names (wildcards allowed). Not the miner's launcher app, which stays
+# open while idle. Add other miners here.
+$miners = @('kryptex_*miner*')
 while ($true) {
     try {
+        $mining = [bool](Get-Process -Name $miners -ErrorAction SilentlyContinue)
         $rows = nvidia-smi "--query-gpu=$query" --format=csv,noheader,nounits
         if ($LASTEXITCODE -ne 0) { throw "nvidia-smi exit code $LASTEXITCODE" }
         $text = ''
@@ -154,7 +158,11 @@ while ($true) {
                 $n = 0.0
                 # Unsupported sensors print [N/A] and are skipped.
                 if ([double]::TryParse($v[$i], 'Float', [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
-                    $text += "nvidia_smi_$($f[0]){gpu=`"$($v[0])`",name=`"$($v[1])`"} $($n * $f[1])`n"
+                    $labels = "{gpu=`"$($v[0])`",name=`"$($v[1])`"}"
+                    $text += "nvidia_smi_$($f[0])$labels $($n * $f[1])`n"
+                    # Only exists while mining, so sums over it count mining time only.
+                    # ponytail: whole-card power, so gaming while mining is counted too.
+                    if ($mining -and $f[0] -eq 'power_draw_watts') { $text += "mining_gpu_power_watts$labels $n`n" }
                 }
             }
             $i++

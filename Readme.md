@@ -107,6 +107,7 @@ What it ships:
 - Host metrics, including RAM, GPU engine time and GPU memory (`windows_*`, so the Linux `node_*` dashboards and alerts don't cover them; use the **Windows PC** dashboard).
 - The System and Application event logs, and `C:\ProgramData\apps\<app>\*.log`.
 - NVIDIA GPUs: a startup task reads `nvidia-smi` every 15 seconds (`nvidia_smi_*`: load, temperature, power, fan, memory, clocks).
+- Mining power: `mining_gpu_power_watts` exists only while a process in the `$miners` list is running (default: Kryptex's miners). It is GPU power only, not the whole PC.
 - FPS, where RivaTuner Statistics Server is installed: a logon task publishes `rtss_fps_average` and `rtss_fps_min` (lowest one-second sample per 15 s, not a 1% low) per program. RTSS must be running. Desktop apps are hidden by the `$skip` list in the script.
 
 Alloy's only listening port is bound to `127.0.0.1:12345`; no inbound firewall rule is needed. Rerun the script to re-apply the config. Upgrade Alloy with `winget upgrade GrafanaLabs.Alloy`.
