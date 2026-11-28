@@ -7,3 +7,4 @@ group_vars/**/vault.yml
 files/*.deb
 .stfolder
 .stversions
+dist/

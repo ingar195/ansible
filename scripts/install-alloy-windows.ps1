@@ -145,12 +145,80 @@ $query = "index,name," + ($fields.Keys -join ',')
 # Miner process names (wildcards allowed). Not the miner's launcher app, which stays
 # open while idle. Add other miners here.
 $miners = @('kryptex_*miner*')
+
+# Norgespris + Linja nettleie (Sunnmore, private household), NOK/kWh incl. VAT. Grid day
+# and night rates include elavgift and Enova. Newest period last; add a line when prices
+# change, then rerun the installer. Rows already logged keep the price they were logged with.
+#   https://www.nve.no/reguleringsmyndigheten/kunde/stroem/dette-er-norgespris/
+#   https://www.linja.no/nettleige
+# Not included: the monthly kapasitetsledd (set by the whole home's peaks) and any
+# supplier paslag. Assumes the home stays under Norgespris's 5000 kWh/month cap.
+$tariffs = @(
+    @{ From = '2026-07-01'; Power = 0.50;   Day = 0.3867; Night = 0.2867; Status = 'published' }
+    # 2027 as of 2026-11-28: Norgespris 45 ore ex. VAT is only PROPOSED (budget), and Linja
+    # had not published 2027 prices. Grid = 2026 rates + proposed elavgift rise (7.13 to 7.32).
+    @{ From = '2027-01-01'; Power = 0.5625; Day = 0.3891; Night = 0.2891; Status = 'provisional' }
+)
+function Get-Tariff([datetime]$time) {
+    $t = $tariffs | Where-Object { $time -ge [datetime]$_.From } | Select-Object -Last 1
+    if (-not $t) { return $null }
+    # Day is 06-22 every day of the week, in the PC's local (Norwegian) time.
+    $grid = if ($time.Hour -ge 6 -and $time.Hour -lt 22) { $t.Day } else { $t.Night }
+    @{ Power = $t.Power; Grid = $grid; Total = [math]::Round($t.Power + $grid, 4); Status = $t.Status }
+}
+
+# The permanent record. Prometheus drops data after its retention period; nothing deletes
+# these files, not even uninstalling Alloy. One file per month, one row per 5 minutes mined.
+$logDir = "$env:ProgramData\alloy-mining-log"
+$bucket = $null
+$pending = @() # finished rows not yet on disk
+$last = $null
+function ConvertTo-LogRows($finished) {
+    foreach ($b in $finished.Gpus.Values) {
+        [pscustomobject]@{
+            start = $finished.Key; end = $b.End; pc = $env:COMPUTERNAME; gpu = $b.Gpu; gpu_name = $b.Name
+            mining_seconds = [math]::Round($b.Seconds, 1); kwh = [math]::Round($b.Kwh, 6)
+            power_nok_per_kwh = $b.Power; grid_nok_per_kwh = $b.Grid
+            cost_nok = [math]::Round($b.Cost, 6); price_status = $b.Status
+        }
+    }
+}
+function Add-ToBucket($bucket, $gpu, $name, [double]$watts, [double]$seconds, $tariff, $end) {
+    if (-not $bucket.Gpus[$gpu]) {
+        $bucket.Gpus[$gpu] = @{ Gpu = $gpu; Name = $name; Seconds = 0.0; Kwh = 0.0; Cost = 0.0
+            Power = $tariff.Power; Grid = $tariff.Grid; Status = $tariff.Status }
+    }
+    $b = $bucket.Gpus[$gpu]
+    $kwh = $watts * $seconds / 3600000
+    $b.Seconds += $seconds; $b.Kwh += $kwh; $b.Cost += $kwh * $tariff.Total; $b.End = $end
+}
+
 while ($true) {
     try {
         $mining = [bool](Get-Process -Name $miners -ErrorAction SilentlyContinue)
         $rows = nvidia-smi "--query-gpu=$query" --format=csv,noheader,nounits
         if ($LASTEXITCODE -ne 0) { throw "nvidia-smi exit code $LASTEXITCODE" }
         $text = ''
+        $now = Get-Date
+        $tariff = Get-Tariff $now
+        # Time since the previous reading, capped so sleep or a stall is never billed.
+        $seconds = if ($last) { [math]::Min(($now - $last).TotalSeconds, 30) } else { 15 }
+        $last = $now
+        # 5-minute bucket; also ends when the price changes or mining stops.
+        $key = '{0:yyyy-MM-ddTHH}:{1:00}{2:zzz}' -f $now, ($now.Minute - $now.Minute % 5), $now
+        if ($bucket -and (-not $mining -or $bucket.Key -ne $key)) {
+            $pending += @(ConvertTo-LogRows $bucket)
+            $bucket = $null
+        }
+        if ($pending) {
+            try {
+                foreach ($month in $pending | Group-Object { $_.start.Substring(0, 7) }) {
+                    $month.Group | Export-Csv "$logDir\mining-$($month.Name).csv" -Append -NoTypeInformation -Encoding utf8 -ErrorAction Stop
+                    $pending = @($pending | Where-Object { $_.start.Substring(0, 7) -ne $month.Name })
+                }
+            } catch { } # file open in Excel: kept and retried
+        }
+        if ($mining -and $tariff -and -not $bucket) { $bucket = @{ Key = $key; Gpus = @{} } }
         $i = 2
         foreach ($f in $fields.Values) {
             foreach ($row in $rows) {
@@ -162,11 +230,18 @@ while ($true) {
                     $text += "nvidia_smi_$($f[0])$labels $($n * $f[1])`n"
                     # Only exists while mining, so sums over it count mining time only.
                     # ponytail: whole-card power, so gaming while mining is counted too.
-                    if ($mining -and $f[0] -eq 'power_draw_watts') { $text += "mining_gpu_power_watts$labels $n`n" }
+                    if ($mining -and $f[0] -eq 'power_draw_watts') {
+                        $text += "mining_gpu_power_watts$labels $n`n"
+                        if ($tariff) {
+                            $text += "mining_gpu_cost_nok_per_hour$labels $($n / 1000 * $tariff.Total)`n"
+                            Add-ToBucket $bucket $v[0] $v[1] $n $seconds $tariff $now.ToString('yyyy-MM-ddTHH:mm:sszzz')
+                        }
+                    }
                 }
             }
             $i++
         }
+        if ($tariff) { $text += "electricity_price_nok_per_kwh $($tariff.Total)`n" }
         # Write then rename, so Alloy never reads a half-written file. No BOM, LF only.
         [IO.File]::WriteAllText("$out.tmp", $text)
         Move-Item "$out.tmp" $out -Force
@@ -177,6 +252,44 @@ while ($true) {
     Start-Sleep -Seconds 15
 }
 '@
+    New-Item -ItemType Directory -Force "$env:ProgramData\alloy-mining-log" | Out-Null
+
+    # Monthly and daily summaries of the log, for documentation.
+    Set-Content "$dir\mining-report.ps1" -Encoding utf8 -Value @'
+# Managed by scripts/install-alloy-windows.ps1 -- do not hand-edit.
+param(
+    # Add folders with logs copied from other PCs to get one combined report.
+    [string[]]$LogDir = "$env:ProgramData\alloy-mining-log",
+    [string]$OutDir = "$([Environment]::GetFolderPath('MyDocuments'))\mining-reports"
+)
+$ErrorActionPreference = 'Stop'
+$rows = @($LogDir | ForEach-Object { Get-ChildItem $_ -Filter 'mining-*.csv' } | ForEach-Object { Import-Csv $_.FullName })
+if (-not $rows) { Write-Host 'No mining log rows yet.'; return }
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$inv = [Globalization.CultureInfo]::InvariantCulture
+function Get-Sum($group, $column) { ($group | ForEach-Object { [double]::Parse($_.$column, $inv) } | Measure-Object -Sum).Sum }
+foreach ($period in @{ Name = 'monthly'; Length = 7 }, @{ Name = 'daily'; Length = 10 }) {
+    $summary = $rows | Group-Object { $_.start.Substring(0, $period.Length) }, pc | ForEach-Object {
+        $g = $_.Group
+        $kwh = Get-Sum $g 'kwh'; $cost = Get-Sum $g 'cost_nok'
+        [pscustomobject]@{
+            period = $g[0].start.Substring(0, $period.Length); pc = $g[0].pc
+            # With several GPUs this is GPU-hours.
+            gpu_mining_hours = [math]::Round((Get-Sum $g 'mining_seconds') / 3600, 2)
+            gpu_kwh = [math]::Round($kwh, 3); cost_nok = [math]::Round($cost, 2)
+            average_nok_per_kwh = if ($kwh) { [math]::Round($cost / $kwh, 4) } else { 0 }
+            price_status = ($g.price_status | Sort-Object -Unique) -join '+'
+            scope = 'GPU only, incl. VAT, excl. capacity charge'
+        }
+    } | Sort-Object period, pc
+    $file = "$OutDir\mining-$($period.Name).csv"
+    # -UseCulture: separator and decimal comma that Excel expects on this PC.
+    $summary | Export-Csv $file -NoTypeInformation -Encoding utf8 -UseCulture
+    if ($period.Name -eq 'monthly') { $summary | Format-Table period, pc, gpu_mining_hours, gpu_kwh, cost_nok, price_status }
+    Write-Host "Saved $file"
+}
+'@
+
     $task = 'Alloy NVIDIA metrics'
     Stop-ScheduledTask $task -ErrorAction SilentlyContinue
     Register-ScheduledTask $task -Force `
